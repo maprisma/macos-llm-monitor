@@ -1,6 +1,97 @@
-# Maprisma LLM Monitor for COSMIC
+# Maprisma LLM Monitor for macOS, COSMIC and KDE
 
 **See at a glance when a local LLM is using your GPU, how much it holds, how full its context is, and who is using it.**
+
+## macOS (Apple Silicon: M1 to M4)
+
+A native SwiftUI menu bar app for Macs with Apple Silicon and unified memory, for **Ollama**, **llama.cpp**
+(`llama-server`), **LM Studio**, **MLX LM** (`mlx_lm.server`) and **vLLM**.
+
+- **Menu bar:** a chip. It is dim while no model is loaded. While a model is loaded, the chip and a label
+  like `12.4G 31%` show the unified memory held by the models and how full the model's context is. Both are
+  coloured by fill: green below 50 %, yellow below 75 %, orange below 90 %, red from 90 %. Without context
+  figures the colour comes from model memory against what the GPU may use. A red `!` (`12.4G! 31%`) means
+  model memory spilled (see below). The label pulses while the GPU is generating.
+- **Window (click the chip, about 400 × 660 pt):**
+  - **Unified memory:** chip and GPU core count (e.g. *Apple M4 Pro · 20-core GPU*), model memory against total
+    unified memory, a bar for models / desktop & apps / free, GPU utilization (device, renderer, tiler), how
+    much memory the GPU may wire, memory pressure and swap.
+  - **Spill warning:** shown when the loaded models need more than the GPU may use
+    (`iogpu.wired_limit_mb`, by default about ⅔ of RAM up to 36 GB and ¾ above), or when macOS is under
+    memory pressure or swapping out while a model is loaded.
+  - **Context:** the primary model's context buffer, output buffer and tokens per second.
+  - **Runtimes:** one card per running runtime with a badge, each model's name, its unified memory, context
+    fill bar with token counts, tok/s and a pulsing dot while it generates, plus CPU, the API port and the
+    programs connected to it.
+  - **Free Model Memory:** unloads Ollama models (`keep_alive: 0`), llama.cpp router models
+    (`/models/unload`) and LM Studio models (`lms unload --all`). It then shows, and sends as a
+    notification, what it unloaded and which servers you must stop yourself (a single-model `llama-server`,
+    `mlx_lm.server`, vLLM).
+  - **Open btop** in Terminal when Homebrew's `btop` is installed, otherwise **Open Activity Monitor**.
+  - **Language** (System or one of eight languages), **Launch at login**, **Quit** (⌘Q).
+
+### Install on an M4 Mac
+
+You need macOS 13 Ventura or later, and Xcode or the Command Line Tools (`xcode-select --install`), which
+also provide Python 3. Homebrew's `python3` is used first when it is installed. The collector needs no
+pip packages.
+
+```sh
+git clone <this repository> && cd macos-llm-monitor
+./install-mac.sh
+```
+
+`install-mac.sh` runs `./build-mac.sh`, copies the app to `/Applications` (or `~/Applications`) and starts it.
+The chip appears in the menu bar; the app has no Dock icon (`LSUIElement`). Turn on **Launch at login** in
+its window to start it at every login.
+
+To only build: `./build-mac.sh` creates `dist/Maprisma LLM Monitor.app`. It runs `swift build -c release`,
+bundles `scripts/llm-monitor.py` and `translations/`, and signs the app ad hoc (`codesign -s -`).
+`UNIVERSAL=1 ./build-mac.sh` builds for both arm64 and x86_64. The app is not notarized. To copy it to
+another Mac, right-click it there and choose **Open** the first time.
+
+During development, run `swift run` from the checkout. The app finds `./scripts/llm-monitor.py` and
+`./translations` there.
+
+### How the Mac data is read
+
+`scripts/llm-monitor.py` runs as a child of the app (`python3 -I`, PATH
+`/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`). It prints one JSON snapshot every two seconds, using only
+the Python standard library. The app reads the lines asynchronously. On quit it stops the collector
+(SIGTERM, then SIGKILL). If the app crashes, the collector sees that its parent is gone and exits too.
+
+| What | Where it comes from on macOS |
+| --- | --- |
+| GPU utilization, chip, GPU memory | `ioreg -a -r -c IOAccelerator -d 1` (`PerformanceStatistics`), parsed with `plistlib` |
+| Unified memory, pressure, swap | `sysctl hw.memsize kern.memorystatus_vm_pressure_level vm.swapusage iogpu.wired_limit_mb`, `vm_stat` |
+| Runtime processes | `ps -axo pid=,ppid=,uid=,rss=,pcpu=,time=,comm=` + `ps -axww -o pid=,args=` (comm can contain spaces) |
+| Per-process memory | physical footprint from `proc_pid_rusage` (Activity Monitor's *Memory*, includes Metal buffers) or RSS, whichever is larger |
+| API ports and clients | `lsof -nP -iTCP -sTCP:LISTEN,ESTABLISHED -F pcnT`; a runtime started with `--port` is found automatically |
+| Models, context, speed | the runtimes' local APIs: Ollama `/api/ps`, llama.cpp `/models`, `/slots`, `/metrics`, LM Studio `/api/v1/models`, vLLM `/v1/models` + `/metrics`, MLX LM from its `--model` |
+
+Memory is counted once per model. The Ollama runner and `/api/ps` report the same bytes, so the larger of
+the two is used, and `ollama serve` and the menu bar app are not counted. For LM Studio, its Electron
+helpers are not counted; its largest process holds the model. Only your own processes (and root's launchd
+daemons) are read. Another account cannot choose the names this app shows.
+
+On macOS the snapshot keeps the Linux schema: `gpu.vram_*` describe the unified memory pool. It adds
+`platform: "darwin"`, `gpu.{unified, name, cores, renderer, tiler, gpu_memory, gpu_limit}`,
+`memory_pressure`, `spill.{bytes, reason}` and `runtimes[].port`. `llm-monitor.py --free` is the action
+behind **Free Model Memory**.
+
+### Tests on the Mac
+
+```sh
+python3 -m unittest discover -s tests -v   # collector, incl. tests/test_macos_llm.py (mocked ioreg, vm_stat, sysctl, ps, lsof)
+swift test                                 # MonitorCore: thresholds, formats, snapshot parsing, catalogs
+```
+
+`.github/workflows/macos-ci.yml` runs both on `macos-latest`. It also builds the app, checks the bundle
+(Info.plist, resources, signature) and starts the app to check that its collector ends with it.
+
+The rest of this file is about the Linux ports.
+
+## COSMIC and KDE Plasma (Linux)
 
 A native COSMIC panel applet (Rust/libcosmic) for people who run local models with **llama.cpp**, **Ollama**,
 **LM Studio** or **vLLM**. It is one of the [Maprisma](https://github.com/maprisma) apps and the COSMIC port of

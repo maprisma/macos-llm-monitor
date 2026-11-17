@@ -1,0 +1,84 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tool versions
+        run: |
+          sw_vers
+          uname -m
+          python3 --version
+          swift --version
+
+      - name: Python tests (collector, translations)
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Collector snapshot on this Mac
+        run: |
+          python3 -I scripts/llm-monitor.py --once | tee snapshot.json
+          python3 - <<'PY'
+          import json
+          snap = json.load(open("snapshot.json"))
+          assert snap["platform"] == "darwin", snap
+          assert snap["gpu"]["unified"] and snap["gpu"]["vram_total"] > 0, snap["gpu"]
+          assert snap["system"]["mem_used"] > 0, snap["system"]
+          assert {r["id"] for r in snap["runtimes"]} == {"llamacpp", "ollama", "lmstudio", "vllm", "mlx"}
+          print("chip:", snap["gpu"]["name"], "| pressure:", snap["memory_pressure"]["level"])
+          PY
+
+      - name: Swift tests (MonitorCore)
+        run: swift test
+
+      - name: Build the app
+        run: ./build-mac.sh
+
+      - name: Verify the .app bundle
+        run: |
+          app="dist/Maprisma LLM Monitor.app"
+          test -x "$app/Contents/MacOS/MaprismaLLMMonitor"
+          test -f "$app/Contents/Resources/scripts/llm-monitor.py"
+          for code in en de fr es it pt nl pl; do
+            for part in "" extra/ mac/; do
+              test -f "$app/Contents/Resources/translations/$part$code.json"
+            done
+          done
+          plutil -lint "$app/Contents/Info.plist"
+          test "$(plutil -extract LSUIElement raw "$app/Contents/Info.plist")" = true
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = io.github.ubruckhaus.MaprismaLLMMonitor
+          test "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" = 13.0
+          codesign --verify --deep --strict --verbose=2 "$app"
+          lipo -archs "$app/Contents/MacOS/MaprismaLLMMonitor"
+
+      - name: Smoke test (starts its collector, which ends with the app)
+        run: |
+          app="dist/Maprisma LLM Monitor.app"
+          "$app/Contents/MacOS/MaprismaLLMMonitor" &
+          pid=$!
+          sleep 10
+          kill -0 "$pid"                         # still running
+          pgrep -f "Resources/scripts/llm-monitor.py" # its collector runs
+          kill -KILL "$pid"                      # no clean quit: the collector must notice
+          for _ in $(seq 1 20); do
+            pgrep -f "Resources/scripts/llm-monitor.py" >/dev/null || { echo "collector ended"; exit 0; }
+            sleep 0.5
+          done
+          echo "collector outlived the app" >&2
+          exit 1
+
+      - name: Upload the app
+        if: success()
+        run: ditto -c -k --keepParent "dist/Maprisma LLM Monitor.app" "dist/Maprisma-LLM-Monitor-macOS.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Maprisma-LLM-Monitor-macOS
+          path: dist/Maprisma-LLM-Monitor-macOS.zip

@@ -10,6 +10,11 @@ name: LM Studio's engine is also called `llama-server`.
 - Ollama            ollama serve / ollama runner
 - LM Studio         the lm-studio daemon and its bundled engines (~/.lmstudio)
 - vLLM              `vllm serve` / vllm.entrypoints and its VLLM::* engine processes
+- MLX LM (macOS)    mlx_lm.server / mlx_vlm.server
+
+On macOS (Apple Silicon) there is no /proc and no DRM: see mac_snapshot(), which
+reads ps, lsof, ioreg, sysctl and vm_stat instead and reports unified memory.
+`--free` unloads models through the runtimes' APIs (the macOS app's button).
 
 Per-process GPU memory comes from DRM fdinfo (drm-memory-vram), deduplicated by
 drm-client-id, so the monitor shows which runtime actually holds VRAM.
@@ -236,8 +241,12 @@ def trusted(pid):
     """Our own processes, or system services, which only root can start.
 
     Another local account's processes would let that account choose the
-    names, model names and API answers this widget shows.
+    names, model names and API answers this widget shows. On macOS (no /proc)
+    the owner comes from `ps`: our own processes, or root's launchd daemons.
     """
+    info = _mac_proc(pid)
+    if info is not None:
+        return info["uid"] in (os.getuid(), 0)
     try:
         if os.stat(f"/proc/{pid}").st_uid == os.getuid():
             return True
@@ -596,6 +605,9 @@ _quiet = {}     # model name -> last figures, (was busy at the last look, slots)
 
 def cpu_ticks(pid):
     """utime + stime of a process, None when it cannot be read."""
+    info = _mac_proc(pid)
+    if info is not None:
+        return info["ticks"]
     stat = read(f"/proc/{pid}/stat")
     try:
         fields = stat[stat.rfind(")") + 2:].split()
@@ -606,7 +618,10 @@ def cpu_ticks(pid):
 
 def written(pid):
     """Bytes a process wrote (files and sockets: a streamed reply), None when its
-    io file cannot be read (another user's service)."""
+    io file cannot be read (another user's service). macOS keeps no such
+    counter: the CPU time alone tells whether the model works there."""
+    if _mac_proc(pid) is not None:
+        return 0
     for line in read(f"/proc/{pid}/io").splitlines():
         if line.startswith("wchar:"):
             try:
@@ -863,6 +878,9 @@ URL_FLAGS = ("-mu", "--model-url")
 
 def server_argv(pid):
     """A process's arguments as it got them (spaces inside a path kept)."""
+    info = _mac_proc(pid)
+    if info is not None:
+        return mac_argv(info)
     return [arg for arg in read(f"/proc/{pid}/cmdline").split("\0") if arg]
 
 
@@ -939,7 +957,7 @@ def server_for(processes, args):
     for pid, comm, _ in processes:
         if comm != "llama-server":
             continue
-        argv = [arg for arg in read(f"/proc/{pid}/cmdline").split("\0") if arg]
+        argv = server_argv(pid)
         if argv[1:] == list(args[1:]) or (wanted and model_path(argv[1:]) == wanted):
             return pid
     return None
@@ -1073,9 +1091,11 @@ UNIT_DIRS = ("~/.config/systemd/user", "/etc/systemd/user", "/usr/lib/systemd/us
              "/etc/systemd/system", "/usr/lib/systemd/system")
 INSTALL_HINTS = {
     "llamacpp": {"commands": ("llama-server",), "units": ("llama-server.service",)},
-    "ollama": {"commands": ("ollama",), "units": ("ollama.service",)},
-    "lmstudio": {"commands": ("lms", "lm-studio"), "paths": ("~/.lmstudio",)},
+    "ollama": {"commands": ("ollama",), "units": ("ollama.service",), "paths": ("/Applications/Ollama.app",)},
+    "lmstudio": {"commands": ("lms", "lm-studio"),
+                 "paths": ("~/.lmstudio", "/Applications/LM Studio.app", "~/Applications/LM Studio.app")},
     "vllm": {"commands": ("vllm",), "units": ("vllm.service",), "module": "vllm"},
+    "mlx": {"commands": ("mlx_lm.server", "mlx_lm"), "module": "mlx_lm"},
 }
 _installed = {"tick": 0, "found": {}}
 
@@ -1126,6 +1146,614 @@ def other_gpu_apps(llm_pids, every=5):
     return _other_cache["apps"]
 
 
+# --- macOS (Apple Silicon, Metal, unified memory) -------------------------------
+#
+# No /proc and no DRM fdinfo: processes come from `ps`, listening and client
+# sockets from `lsof`, the GPU from the IORegistry (`ioreg`) and memory from
+# `sysctl` and `vm_stat`. The model's weights, KV cache and Metal buffers live in
+# the one unified memory pool the CPU uses too, so "VRAM" on macOS means the
+# unified memory a runtime holds, and a model "spills" when macOS has to swap
+# it out or it needs more than the GPU may wire (iogpu.wired_limit_mb).
+
+IS_MAC = sys.platform == "darwin"
+MAC_RUNTIMES = RUNTIMES + ("mlx",)
+NAMES["mlx"] = "MLX LM"
+PORTS.setdefault("mlx", 8080)   # mlx_lm.server's default; --port wins
+DEFAULT_PORTS = dict(PORTS)
+# Absolute paths: a PATH entry of another account cannot stand in for them.
+PS, LSOF, IOREG, SYSCTL, VM_STAT = "/bin/ps", "/usr/sbin/lsof", "/usr/sbin/ioreg", "/usr/sbin/sysctl", "/usr/bin/vm_stat"
+MAC_TOOL_LIMIT = 16 * 2**20
+SPILL_SHOWN = 256 * 2**20       # the panels show a warning from here on
+MAC_PROCS = {}                  # pid (str) -> ps row of the current snapshot
+
+
+def _mac_proc(pid):
+    """The ps row of `pid` in this snapshot (macOS only), else None."""
+    return MAC_PROCS.get(str(pid)) if IS_MAC and MAC_PROCS else None
+
+
+def run_bytes(argv, timeout=3.0, limit=MAC_TOOL_LIMIT):
+    """stdout of a short system tool (ps, lsof, ioreg, sysctl, vm_stat), b"" when it
+    cannot run or runs too long. A non-zero exit keeps what it printed: `sysctl`
+    exits 1 for one unknown name but still prints the others, `lsof` exits 1
+    when it finds nothing."""
+    try:
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=timeout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return b""
+    return result.stdout[:limit]
+
+
+def run_text(argv, timeout=3.0):
+    return run_bytes(argv, timeout).decode("utf-8", "replace")
+
+
+def _libsystem():
+    import ctypes
+    return ctypes, ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+
+
+def mac_procargs(pid):
+    """(executable, argv) of one of our own processes from sysctl KERN_PROCARGS2,
+    which keeps spaces inside arguments (ps joins them), or None."""
+    try:
+        ctypes, libc = _libsystem()
+        libc.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                                ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+        argmax, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+        if libc.sysctl((ctypes.c_int * 2)(1, 8), 2, ctypes.byref(argmax), ctypes.byref(size), None, 0) != 0:
+            return None  # CTL_KERN, KERN_ARGMAX
+        buffer, size = ctypes.create_string_buffer(argmax.value), ctypes.c_size_t(argmax.value)
+        if libc.sysctl((ctypes.c_int * 3)(1, 49, int(pid)), 3, buffer, ctypes.byref(size), None, 0) != 0:
+            return None  # CTL_KERN, KERN_PROCARGS2: argc, exec path, padding, argv, environment
+        raw = buffer.raw[:size.value]
+        argc = int.from_bytes(raw[:4], sys.byteorder)
+        executable, _, rest = raw[4:].partition(b"\0")
+        argv = [arg.decode("utf-8", "replace") for arg in rest.lstrip(b"\0").split(b"\0")[:argc]]
+        return executable.decode("utf-8", "replace"), argv
+    except (OSError, ValueError, AttributeError, ImportError):
+        return None
+
+
+def mac_footprint(pid):
+    """Physical footprint of a process (what Activity Monitor calls Memory), from
+    proc_pid_rusage: it includes the Metal/IOAccelerator memory the process
+    holds, which RSS leaves out. None for another account's process."""
+    try:
+        ctypes, libc = _libsystem()
+
+        class RusageInfoV0(ctypes.Structure):
+            _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(name, ctypes.c_uint64) for name in (
+                "user_time", "system_time", "pkg_idle_wkups", "interrupt_wkups", "pageins",
+                "wired_size", "resident_size", "phys_footprint", "proc_start_abstime", "proc_exit_abstime")]
+        info = RusageInfoV0()
+        if libc.proc_pid_rusage(int(pid), 0, ctypes.byref(info)) != 0:  # RUSAGE_INFO_V0
+            return None
+        return int(info.phys_footprint)
+    except (OSError, ValueError, AttributeError, ImportError):
+        return None
+
+
+def cputime_ticks(text):
+    """ps `time` ("[dd-][hh:]mm:ss.cc") in clock ticks (1/100 s), None if malformed."""
+    days, _, clock = text.strip().rpartition("-")
+    try:
+        seconds = 0.0
+        for part in clock.split(":"):
+            seconds = seconds * 60 + float(part)
+        seconds += int(days or 0) * 86400
+    except ValueError:
+        return None
+    return round(seconds * 100) if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def parse_ps(stats_text, args_text):
+    """{pid: row} from `ps -axo pid=,ppid=,uid=,rss=,pcpu=,time=,comm=` and
+    `ps -axww -o pid=,args=`. Two calls because comm (the executable path, e.g.
+    /Applications/LM Studio.app/Contents/MacOS/LM Studio) can hold spaces: as the
+    last column it is read whole."""
+    table = {}
+    for line in stats_text.splitlines():
+        parts = line.split(None, 6)
+        if len(parts) < 7 or not parts[0].isdigit():
+            continue
+        pid, ppid, uid, rss, pcpu, cputime, comm = parts
+        try:
+            table[pid] = {"pid": pid, "ppid": ppid, "uid": int(uid), "rss": int(rss) * 1024,
+                          "pcpu": finite(float(pcpu)) or 0.0, "ticks": cputime_ticks(cputime),
+                          "comm": comm.strip(), "name": os.path.basename(comm.strip()), "args": comm.strip()}
+        except ValueError:
+            continue
+    for line in args_text.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        if pid in table and args.strip():
+            table[pid]["args"] = args.strip()
+    return table
+
+
+def mac_ps():
+    return parse_ps(run_text([PS, "-axo", "pid=,ppid=,uid=,rss=,pcpu=,time=,comm="]),
+                    run_text([PS, "-axww", "-o", "pid=,args="]))
+
+
+def mac_argv(info):
+    """A process's arguments: exact from KERN_PROCARGS2 for our own processes,
+    else the ps command line split at spaces."""
+    if "argv" not in info:
+        exact = mac_procargs(info["pid"]) if info["uid"] == os.getuid() else None
+        info["argv"] = exact[1] if exact and exact[1] else info["args"].split()
+    return info["argv"]
+
+
+MLX_RE = re.compile(r"\bmlx_(?:lm|vlm)(?:\.server\b|\s+server\b|/server\.py\b)|\bmlx_lm\.server\b|\bmlx-lm\s+serve")
+VLLM_RE = re.compile(r"\bvllm(\s+serve\b|\.entrypoints)")
+
+
+def mac_classify(info):
+    """The runtime a macOS process belongs to, or None. The app bundle or path
+    decides before the name: LM Studio's engine and old Ollama runners are also
+    called llama-server."""
+    name, comm, args = info["name"], info["comm"], info["args"]
+    where = f"{comm} {args}"
+    lower = where.lower()
+    if "llm-monitor.py" in args:
+        return None
+    if name == "ollama" or "ollama.app/" in lower or "/ollama/" in where or "/blobs/sha256-" in where:
+        return "ollama"
+    if "lm studio" in lower or ".lmstudio" in where or "lm-studio" in where:
+        return "lmstudio"
+    if name == "llama-server" or name in LLAMACPP_TOOLS:
+        return "llamacpp"
+    if MLX_RE.search(args):
+        return "mlx"
+    if name.lower().startswith("vllm") or VLLM_RE.search(args):
+        return "vllm"
+    return None
+
+
+def mac_process_groups(table):
+    """Trusted runtime processes as (pid, name, command line), grouped by runtime id."""
+    groups = {}
+    me = str(os.getpid())
+    for pid, info in table.items():
+        if pid == me or info["uid"] not in (os.getuid(), 0):
+            continue
+        runtime = mac_classify(info)
+        if runtime:
+            groups.setdefault(runtime, []).append((pid, info["name"], info["args"]))
+    return groups
+
+
+def parse_lsof(text):
+    """[{pid, command, state, local, remote}] from `lsof -F pcnT` TCP sockets."""
+    sockets, pid, command, current = [], None, "", None
+
+    def flush():
+        if current and current.get("name"):
+            local, _, remote = current["name"].partition("->")
+            sockets.append({"pid": pid, "command": command, "state": current.get("state", ""),
+                            "local": port_of(local), "remote": port_of(remote) if remote else None})
+    for line in text.splitlines():
+        tag, value = line[:1], line[1:]
+        if tag == "p":
+            flush()
+            pid, command, current = value, "", None
+        elif tag == "c":
+            command = value
+        elif tag == "f":
+            flush()
+            current = {}
+        elif tag == "n" and current is not None:
+            current["name"] = value
+        elif tag == "T" and current is not None and value.startswith("ST="):
+            current["state"] = value[3:]
+    flush()
+    return sockets
+
+
+def port_of(address):
+    """The port of "127.0.0.1:11434", "[::1]:8080" or "*:1234", else None."""
+    port = address.rsplit(":", 1)[-1] if ":" in address else ""
+    return int(port) if port.isdigit() and 0 < int(port) < 65536 else None
+
+
+def mac_sockets():
+    return parse_lsof(run_text([LSOF, "-nP", "+c", "0", "-iTCP", "-sTCP:LISTEN,ESTABLISHED", "-F", "pcnT"], timeout=4.0))
+
+
+def mac_client_label(info, command):
+    args = (info or {}).get("args", "") or command
+    if "opencode" in args:
+        return "opencode"
+    if "/pi/" in args or command == "pi":
+        return "pi"
+    if "lm studio" in args.lower() or "llm-monitor.py" in args:
+        return None
+    return clean((info or {}).get("name") or command, 40) or None
+
+
+def mac_ports_and_clients(groups, sockets, table):
+    """({runtime: API port}, {runtime: [client labels]}) from the sockets.
+
+    A runtime's port is the one its own processes listen on (its default when
+    it is among them), so `llama-server --port 8081` or `mlx_lm.server --port
+    8090` is found without parsing flags. Clients are the other processes with
+    a connection to that port."""
+    owner = {pid: runtime for runtime, processes in groups.items() for pid, _, _ in processes}
+    listening = {}
+    for sock in sockets:
+        runtime = owner.get(sock["pid"])
+        if runtime and sock["state"] == "LISTEN" and sock["local"]:
+            listening.setdefault(runtime, set()).add(sock["local"])
+    ports = {}
+    for runtime in groups:
+        found = listening.get(runtime, set())
+        default = DEFAULT_PORTS.get(runtime)
+        ports[runtime] = default if default in found or not found else min(found)
+    by_port = {port: runtime for runtime, port in ports.items()}
+    clients = {}
+    for sock in sockets:
+        runtime = by_port.get(sock["remote"])
+        if not runtime or sock["state"] != "ESTABLISHED" or sock["pid"] in owner:
+            continue
+        info = table.get(sock["pid"])
+        if info is None or info["uid"] != os.getuid():
+            continue
+        label = mac_client_label(info, sock["command"])
+        if label and label not in clients.setdefault(runtime, []):
+            clients[runtime].append(label)
+    return ports, clients
+
+
+def parse_sysctl(text):
+    """{name: value} of `sysctl name ...` output ("hw.memsize: 38654705664")."""
+    values = {}
+    for line in text.splitlines():
+        name, sep, value = line.partition(":")
+        if sep and name.strip():
+            values[name.strip()] = value.strip()
+    return values
+
+
+def parse_swapusage(text):
+    """(total, used) bytes of vm.swapusage ("total = 2048.00M  used = 1076.25M ...")."""
+    scale = {"B": 1, "K": 2**10, "M": 2**20, "G": 2**30, "T": 2**40}
+
+    def field(name):
+        match = re.search(rf"{name}\s*=\s*([\d.]+)([BKMGT]?)", text or "")
+        if not match:
+            return 0
+        value = finite(float(match.group(1))) or 0
+        return min(MAX_QUANTITY, int(value * scale[match.group(2) or "B"]))
+    return field("total"), field("used")
+
+
+def parse_vm_stat(text):
+    """{name: pages, "page_size": bytes} of vm_stat output (names in lower case)."""
+    values = {"page_size": 16384}
+    for line in text.splitlines():
+        match = re.search(r"page size of (\d+) bytes", line)
+        if match:
+            values["page_size"] = int(match.group(1))
+            continue
+        name, sep, value = line.partition(":")
+        value = value.strip().rstrip(".")
+        if sep and value.isdigit():
+            values[name.strip().strip('"').lower()] = int(value)
+    return values
+
+
+def mac_memory(vm, total):
+    """Unified memory in use like Activity Monitor's "Memory Used": app memory
+    (anonymous pages that are not purgeable) + wired + compressed."""
+    page = vm["page_size"]
+    wired = vm.get("pages wired down", 0) * page
+    compressed = vm.get("pages occupied by compressor", 0) * page
+    if "anonymous pages" in vm:
+        app = max(0, vm["anonymous pages"] - vm.get("pages purgeable", 0)) * page
+        used = app + wired + compressed
+    else:
+        free = sum(vm.get(key, 0) for key in ("pages free", "pages inactive", "pages speculative")) * page
+        used = total - free if total else 0
+    used = max(0, min(used, total)) if total else max(0, used)
+    return {"used": used, "wired": wired, "compressed": compressed}
+
+
+def _ioreg_text(value):
+    if isinstance(value, bytes):
+        value = value.split(b"\0")[0].decode("utf-8", "replace")
+    return clean(value, 60) if isinstance(value, str) else ""
+
+
+def parse_ioreg(data):
+    """Apple GPU figures from `ioreg -a -r -c IOAccelerator -d 1` (a plist array).
+
+    PerformanceStatistics of the AGX accelerator: Device / Renderer / Tiler
+    Utilization % and the system memory the GPU has in use and allocated."""
+    import plistlib
+    try:
+        entries = plistlib.loads(data) if data else []
+    except Exception:  # plistlib raises several types on bad input
+        return None
+    entries = entries if isinstance(entries, list) else [entries]
+    candidates = [entry for entry in entries if isinstance(entry, dict)
+                  and isinstance(entry.get("PerformanceStatistics"), dict)]
+    if not candidates:
+        return None
+    # The Apple GPU (AGX...) first, should another accelerator be listed too.
+    entry = sorted(candidates, key=lambda e: not str(e.get("IOClass", "")).startswith("AGX"))[0]
+    stats = entry["PerformanceStatistics"]
+
+    def percent(key):
+        value = finite(stats.get(key))
+        return max(0.0, min(100.0, float(value))) if value is not None else None
+    return {"name": _ioreg_text(entry.get("model")),
+            "cores": quantity(entry.get("gpu-core-count")),
+            "busy": percent("Device Utilization %"),
+            "renderer": percent("Renderer Utilization %"),
+            "tiler": percent("Tiler Utilization %"),
+            "in_use": quantity(stats.get("In use system memory")),
+            "allocated": quantity(stats.get("Alloc system memory"))}
+
+
+def gpu_wired_limit(memsize, limit_mb=0):
+    """How much unified memory the GPU may wire: iogpu.wired_limit_mb when set,
+    else macOS's default working set (about 2/3 of RAM up to 36 GiB, 3/4 above)."""
+    if limit_mb and limit_mb > 0:
+        return min(memsize or MAX_QUANTITY, limit_mb * 2**20)
+    return int(memsize * (0.75 if memsize > 36 * 2**30 else 2 / 3))
+
+
+PRESSURE = {1: "normal", 2: "warn", 4: "critical"}
+SYSCTL_NAMES = ("hw.memsize", "machdep.cpu.brand_string", "kern.memorystatus_vm_pressure_level",
+                "vm.swapusage", "iogpu.wired_limit_mb", "hw.ncpu")
+_mac_state = {"swapouts": None, "time": None}
+
+
+def mac_system():
+    """(gpu, system, memory_pressure) blocks of a macOS snapshot."""
+    values = parse_sysctl(run_text([SYSCTL, *SYSCTL_NAMES]))
+    memsize = number(values.get("hw.memsize"), 0)
+    vm = parse_vm_stat(run_text([VM_STAT]))
+    memory = mac_memory(vm, memsize)
+    gpu = parse_ioreg(run_bytes([IOREG, "-a", "-r", "-c", "IOAccelerator", "-d", "1"])) or {}
+    swap_total, swap_used = parse_swapusage(values.get("vm.swapusage", ""))
+    now, swapouts = time.monotonic(), vm.get("swapouts")
+    rate = None
+    if swapouts is not None and _mac_state["swapouts"] is not None and now > _mac_state["time"]:
+        rate = max(0, swapouts - _mac_state["swapouts"]) / (now - _mac_state["time"])
+    _mac_state.update(swapouts=swapouts, time=now)
+    level = PRESSURE.get(number(values.get("kern.memorystatus_vm_pressure_level"), 0))
+    chip = clean(values.get("machdep.cpu.brand_string"), 60)
+    limit = gpu_wired_limit(memsize, number(values.get("iogpu.wired_limit_mb"), 0))
+    gpu_block = {
+        # The schema the panels know: "VRAM" is the unified memory pool.
+        "vram_used": memory["used"], "vram_total": memsize,
+        "busy": gpu.get("busy"), "temp": None, "power": None, "slot": "",
+        "unified": True, "name": gpu.get("name") or chip, "chip": chip, "cores": gpu.get("cores"),
+        "renderer": gpu.get("renderer"), "tiler": gpu.get("tiler"),
+        "gpu_memory": gpu.get("in_use"), "gpu_memory_allocated": gpu.get("allocated"),
+        "gpu_limit": limit,
+    }
+    pressure = {"level": level, "swap_used": swap_used, "swap_total": swap_total,
+                "swapouts_per_s": round(rate, 1) if rate is not None else None,
+                "compressed": memory["compressed"], "wired": memory["wired"]}
+    return gpu_block, {"cpu": None, "mem_used": memory["used"], "mem_total": memsize}, pressure
+
+
+def mac_model_memory(runtime, processes, sizes, models):
+    """Unified memory a runtime's model(s) hold, each byte counted once.
+
+    Ollama: the runner holds the model, `ollama serve` and the menu bar app do
+    not; /api/ps reports the same bytes, so the larger of the two is taken,
+    never their sum. LM Studio: its Electron helpers are not the model, the
+    largest of its processes holds it (counted only while a model is loaded).
+    Other runtimes (llama-server, mlx_lm.server, vLLM) are model processes."""
+    if runtime == "ollama":
+        runners = sum(sizes[pid] for pid, _, args in processes if re.search(r"\brunner\b", args))
+        return max(runners, sum(model.get("vram") or 0 for model in models))
+    if runtime == "lmstudio":
+        return max((sizes[pid] for pid, _, _ in processes), default=0) if models else 0
+    return sum(sizes[pid] for pid, _, _ in processes)
+
+
+def mlx_models(processes):
+    """mlx_lm.server names its model on the command line; without --model it
+    loads the one each request asks for (its /v1/models lists the whole
+    Hugging Face cache, not what is loaded)."""
+    models = []
+    for pid, _, cmdline in processes:
+        name = model_of_argv(server_argv(pid)) or model_from_cmdline(cmdline)
+        if name and all(model["name"] != name for model in models):
+            models.append({"name": name, "state": "loaded", "context": None})
+    return models
+
+
+def runtime_models(runtime, processes):
+    if not processes:
+        return []
+    if runtime == "llamacpp":
+        return llamacpp_models(processes)
+    if runtime == "ollama":
+        return ollama_models()
+    if runtime == "vllm":
+        return vllm_models(processes)
+    if runtime == "mlx":
+        return mlx_models(processes)
+    return lmstudio_models(processes)
+
+
+def mac_other_apps(table, llm_pids):
+    """The five largest other programs in unified memory (helpers summed by name)."""
+    usage = {}
+    for pid, info in table.items():
+        if pid in llm_pids or info["uid"] != os.getuid():
+            continue
+        name = clean(re.sub(r" Helper( \(.*\))?$", "", info["name"]), 40) or pid
+        usage[name] = usage.get(name, 0) + info["rss"]
+    return [{"name": name, "vram": size} for name, size in sorted(usage.items(), key=lambda item: -item[1])[:5]
+            if size >= 64 * 2**20]
+
+
+def mac_spill(llm_vram, gpu, pressure, active):
+    """(bytes, reason) of model memory that is not in fast unified memory.
+
+    "gpu_limit": the models need more than the GPU may wire, Metal pages the
+    rest. "swap": macOS is under memory pressure or swapping out right now, so
+    part of the models (up to the swap in use) may be on the SSD."""
+    if not active or not llm_vram:
+        return 0, None
+    over = max(0, llm_vram - (gpu.get("gpu_limit") or llm_vram))
+    swapping = pressure["level"] in ("warn", "critical") or (pressure["swapouts_per_s"] or 0) > 0
+    swapped = min(llm_vram, pressure["swap_used"]) if swapping else 0
+    if max(over, swapped) < SPILL_SHOWN:
+        return 0, None
+    return (over, "gpu_limit") if over >= swapped else (swapped, "swap")
+
+
+def mac_snapshot():
+    global _last_time
+    _last_time = time.monotonic()
+    table = mac_ps()
+    MAC_PROCS.clear()
+    MAC_PROCS.update(table)
+    groups = mac_process_groups(table)
+    ports, clients = mac_ports_and_clients(groups, mac_sockets() if groups else [], table)
+    PORTS.update(DEFAULT_PORTS)  # a stopped runtime is looked for on its default port again
+    PORTS.update(ports)
+    installed = installed_runtimes()
+    runtimes, seen = [], set()
+    for runtime in MAC_RUNTIMES:
+        processes = groups.get(runtime, [])
+        seen.update(pid for pid, _, _ in processes)
+        sizes = {pid: max(table[pid]["rss"], mac_footprint(pid) or 0) for pid, _, _ in processes}
+        try:
+            models = runtime_models(runtime, processes)
+        except Exception:  # a reply of an unexpected shape: no model details this time
+            models = []
+        runtimes.append({"id": runtime, "name": NAMES[runtime], "running": bool(processes),
+                         "installed": bool(processes) or installed.get(runtime, True),
+                         "processes": len(processes),
+                         "cpu": round(sum(table[pid]["pcpu"] for pid, _, _ in processes) / CPUS, 1) if processes else None,
+                         "memory": sum(sizes.values()),
+                         "vram": mac_model_memory(runtime, processes, sizes, models) if processes else 0,
+                         "models": models, "spilled": 0, "clients": clients.get(runtime, []),
+                         "port": ports.get(runtime)})
+    gpu, system, pressure = mac_system()
+    system["cpu"] = round(min(100.0, sum(info["pcpu"] for info in table.values()) / CPUS), 1) if table else None
+    loaded = [runtime for runtime in runtimes
+              if any(model["state"] in ("loaded", "loading") for model in runtime["models"]) or runtime["vram"] > 512 * 2**20]
+    llm_vram = sum(runtime["vram"] for runtime in runtimes)
+    if system["mem_total"]:
+        llm_vram = min(llm_vram, system["mem_total"])
+    spilled, reason = mac_spill(llm_vram, gpu, pressure, bool(loaded))
+    for runtime in runtimes:  # each runtime's share of what spilled
+        runtime["spilled"] = int(spilled * runtime["vram"] / llm_vram) if spilled and llm_vram else 0
+    return {
+        "time": int(time.time()),
+        "platform": "darwin",
+        "gpu": gpu,
+        "system": system,
+        "memory_pressure": pressure,
+        "runtimes": runtimes,
+        "active": bool(loaded),
+        "llm_vram": llm_vram,
+        "llm_spilled": spilled,
+        "spill": {"bytes": spilled, "reason": reason},
+        "other_vram": max(0, system["mem_used"] - llm_vram),
+        "other_apps": mac_other_apps(table, seen),
+        "busy": bool(loaded) and (gpu.get("busy") or 0) >= 20,
+        "primary": next((primary(runtime) for runtime in sorted(loaded, key=lambda r: -r["vram"])), None),
+    }
+
+
+# --- Free model memory (macOS panel's button) ------------------------------------
+
+def http_post(port, path, payload, timeout=30.0):
+    """Parsed JSON reply (or {}) of a local POST, None when it fails. Only run
+    when the user asks to free memory; the reply is capped like http_get's."""
+    body = json.dumps(payload).encode()
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        connection.request("POST", path, body, {"Content-Type": "application/json", "Connection": "close"})
+        response = connection.getresponse()
+        data = response.read(HTTP_LIMIT + 1)
+        if not 200 <= response.status < 300 or len(data) > HTTP_LIMIT:
+            return None
+        try:
+            # Ollama answers with JSON lines; the last one is the result.
+            lines = [line for line in data.decode("utf-8", "replace").splitlines() if line.strip()]
+            return json.loads(lines[-1], parse_constant=_no_constant) if lines else {}
+        except ValueError:
+            return {}
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        connection.close()
+
+
+def lms_command():
+    return shutil.which("lms") or next((path for path in (os.path.expanduser("~/.lmstudio/bin/lms"),)
+                                        if os.access(path, os.X_OK)), None)
+
+
+def free_models():
+    """Unload what can be unloaded through the runtimes' own APIs; name the rest.
+
+    Ollama: every loaded model with keep_alive 0 (the server keeps running).
+    llama.cpp router: POST /models/unload per loaded model. LM Studio: `lms
+    unload --all`. A single-model llama-server, mlx_lm.server or vLLM has no
+    unload call: they are listed as "manual", to be stopped where they run."""
+    if IS_MAC:
+        table = mac_ps()
+        MAC_PROCS.clear()
+        MAC_PROCS.update(table)
+        groups = mac_process_groups(table)
+        ports, _ = mac_ports_and_clients(groups, mac_sockets() if groups else [], table)
+        PORTS.update(DEFAULT_PORTS)
+        PORTS.update(ports)
+    else:
+        groups = process_table()
+    freed, failed, manual = [], [], []
+    if groups.get("ollama") or port_open(PORTS["ollama"]):
+        for row in listed(http_json(PORTS["ollama"], "/api/ps"), "models")[:64]:
+            name = str(row.get("name") or row.get("model") or "")
+            if not name:
+                continue
+            reply = http_post(PORTS["ollama"], "/api/generate", {"model": name, "keep_alive": 0})
+            (freed if reply is not None else failed).append(f"Ollama {clean(name.removesuffix(':latest'))}")
+    if groups.get("llamacpp"):
+        servers = [process for process in groups["llamacpp"] if process[1] not in LLAMACPP_TOOLS]
+        router = any(not model_of_argv(server_argv(pid)) for pid, _, _ in servers)
+        rows = [row for row in listed(http_json(PORTS["llamacpp"], "/models"), "data")
+                if isinstance(row.get("status"), dict) and row["status"].get("value") in ("loaded", "loading", "sleeping")] if router else []
+        for row in rows[:64]:
+            reply = http_post(PORTS["llamacpp"], "/models/unload", {"model": row.get("id")})
+            (freed if reply is not None else failed).append(f"llama.cpp {clean(row.get('id'))}")
+        if servers and not router:
+            manual.append("llama-server")
+        if any(process[1] in LLAMACPP_TOOLS for process in groups["llamacpp"]):
+            manual.append("llama.cpp tools")
+    if groups.get("lmstudio"):
+        lms = lms_command()
+        if lms:
+            try:
+                ok = subprocess.run([lms, "unload", "--all"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=60).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                ok = False
+            (freed if ok else failed).append("LM Studio models")
+        else:
+            manual.append("LM Studio")
+    for runtime in ("mlx", "vllm"):
+        if groups.get(runtime):
+            manual.append(NAMES[runtime])
+    title = ("Model memory not fully freed" if failed else "Model memory freed" if freed
+             else "Nothing could be unloaded" if manual else "Nothing to free")
+    return {"title": title, "freed": freed, "failed": failed, "manual": manual}
+
+
 def primary(runtime):
     model = next((model for model in runtime["models"] if model["state"] != "sleeping"), {})
     keys = ("context", "context_used", "context_memory", "output_used", "output_limit", "generating", "speed")
@@ -1133,6 +1761,8 @@ def primary(runtime):
 
 
 def snapshot():
+    if IS_MAC:
+        return mac_snapshot()
     global _last_time
     now = time.monotonic()
     elapsed = (now - _last_time) if _last_time else None
@@ -1232,7 +1862,17 @@ def encode(data):
         return json.dumps({"error": f"snapshot not written: {type(exc).__name__}"})
 
 
+def parent_gone():
+    """True once the app that started us (LLM_MONITOR_PARENT) has ended."""
+    parent = os.environ.get("LLM_MONITOR_PARENT", "")
+    return parent.isdigit() and os.getppid() != int(parent)
+
+
 def main():
+    if "--free" in sys.argv:
+        result = free_models()
+        print(encode(result), flush=True)
+        return 1 if result["failed"] else 0
     once = "--once" in sys.argv
     install_exit_handlers()
     try:
@@ -1247,7 +1887,7 @@ def main():
             return 0
         except Exception as exc:  # keep streaming; the bar shows stale data otherwise
             print(encode({"error": str(exc)[:200]}), flush=True)
-        if once:
+        if once or parent_gone():
             return 0
         time.sleep(INTERVAL)
 

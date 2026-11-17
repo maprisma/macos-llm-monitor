@@ -4,6 +4,7 @@ a status query that fails (e.g. no user bus) is reported, never as "nothing runn
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -30,6 +31,7 @@ exit 1
 """
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "free-gpu.sh stops systemd user services (Linux only)")
 class FreeGpu(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
