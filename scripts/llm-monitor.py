@@ -1326,7 +1326,7 @@ def mac_process_groups(table):
 
 
 def parse_lsof(text):
-    """[{pid, command, state, local, remote}] from `lsof -F pcnT` TCP sockets."""
+    """[{pid, command, state, local, remote}] from `lsof -F pcfnT` TCP sockets."""
     sockets, pid, command, current = [], None, "", None
 
     def flush():
@@ -1359,7 +1359,7 @@ def port_of(address):
 
 
 def mac_sockets():
-    return parse_lsof(run_text([LSOF, "-nP", "+c", "0", "-iTCP", "-sTCP:LISTEN,ESTABLISHED", "-F", "pcnT"], timeout=4.0))
+    return parse_lsof(run_text([LSOF, "-nP", "+c", "0", "-iTCP", "-sTCP:LISTEN,ESTABLISHED", "-F", "pcfnT"], timeout=4.0))
 
 
 def mac_client_label(info, command):

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import MonitorCore
 import ServiceManagement
 import UserNotifications
