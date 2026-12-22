@@ -96,7 +96,7 @@ final class MonitorModel: ObservableObject {
         if !list("freed").isEmpty { parts.append(trf("Unloaded: {0}.", list("freed"))) }
         if !list("failed").isEmpty { parts.append(trf("Could not unload: {0}.", list("failed"))) }
         if !list("manual").isEmpty { parts.append(trf("Stop by hand where it runs: {0}.", list("manual"))) }
-        if parts.isEmpty { parts.append(tr("Nothing is loaded in Ollama, llama.cpp or LM Studio.")) }
+        if parts.isEmpty { parts.append(tr("Nothing is loaded in Ollama, llama.cpp, LM Studio or Strata.")) }
         let title = reply.s("title").isEmpty ? "Model memory not fully freed" : reply.s("title")
         return FreeResult(title: tr(title), body: parts.joined(separator: " "), ok: list("failed").isEmpty)
     }

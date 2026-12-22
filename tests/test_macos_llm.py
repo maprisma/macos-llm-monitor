@@ -389,7 +389,7 @@ class Snapshot(MacCase):
         self.assertFalse(snap["busy"])
         self.assertIsNone(snap["primary"])
         self.assertEqual(snap["llm_vram"], 0)
-        self.assertEqual({r["id"] for r in snap["runtimes"]}, {"llamacpp", "ollama", "lmstudio", "vllm", "mlx"})
+        self.assertEqual({r["id"] for r in snap["runtimes"]}, {"llamacpp", "ollama", "lmstudio", "vllm", "strata", "mlx"})
         self.assertTrue(all(not r["running"] for r in snap["runtimes"]))
 
     def test_tools_missing(self):

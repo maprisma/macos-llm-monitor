@@ -5,7 +5,7 @@
 ## macOS (Apple Silicon: M1 to M4)
 
 A native SwiftUI menu bar app for Macs with Apple Silicon and unified memory, for **Ollama**, **llama.cpp**
-(`llama-server`), **LM Studio**, **MLX LM** (`mlx_lm.server`) and **vLLM**.
+(`llama-server`), **LM Studio**, **MLX LM** (`mlx_lm.server`), **vLLM** and **Strata**.
 
 - **Menu bar:** a chip. It is dim while no model is loaded. While a model is loaded, the chip and a label
   like `12.4G 31%` show the unified memory held by the models and how full the model's context is. Both are
@@ -24,9 +24,9 @@ A native SwiftUI menu bar app for Macs with Apple Silicon and unified memory, fo
     fill bar with token counts, tok/s and a pulsing dot while it generates, plus CPU, the API port and the
     programs connected to it.
   - **Free Model Memory:** unloads Ollama models (`keep_alive: 0`), llama.cpp router models
-    (`/models/unload`) and LM Studio models (`lms unload --all`). It then shows, and sends as a
+    (`/models/unload`), Strata models (`POST /v1/unload`) and LM Studio models (`lms unload --all`). It then shows, and sends as a
     notification, what it unloaded and which servers you must stop yourself (a single-model `llama-server`,
-    `mlx_lm.server`, vLLM).
+    `mlx_lm.server`, vLLM, or a bare Strata engine).
   - **Open btop** in Terminal when Homebrew's `btop` is installed, otherwise **Open Activity Monitor**.
   - **Language** (System or one of eight languages), **Launch at login**, **Quit** (⌘Q).
 
@@ -67,7 +67,7 @@ the Python standard library. The app reads the lines asynchronously. On quit it 
 | Runtime processes | `ps -axo pid=,ppid=,uid=,rss=,pcpu=,time=,comm=` + `ps -axww -o pid=,args=` (comm can contain spaces) |
 | Per-process memory | physical footprint from `proc_pid_rusage` (Activity Monitor's *Memory*, includes Metal buffers) or RSS, whichever is larger |
 | API ports and clients | `lsof -nP -iTCP -sTCP:LISTEN,ESTABLISHED -F pcnT`; a runtime started with `--port` is found automatically |
-| Models, context, speed | the runtimes' local APIs: Ollama `/api/ps`, llama.cpp `/models`, `/slots`, `/metrics`, LM Studio `/api/v1/models`, vLLM `/v1/models` + `/metrics`, MLX LM from its `--model` |
+| Models, context, speed | the runtimes' local APIs: Ollama `/api/ps`, llama.cpp `/models`, `/slots`, `/metrics`, LM Studio `/api/v1/models`, vLLM `/v1/models` + `/metrics`, Strata `/v1/telemetry` (with `/slots` in solo mode and `/v1/models` + `/slots` fallback), MLX LM from its `--model` |
 
 Memory is counted once per model. The Ollama runner and `/api/ps` report the same bytes, so the larger of
 the two is used, and `ollama serve` and the menu bar app are not counted. For LM Studio, its Electron
@@ -94,7 +94,7 @@ The rest of this file is about the Linux ports.
 ## COSMIC and KDE Plasma (Linux)
 
 A native COSMIC panel applet (Rust/libcosmic) for people who run local models with **llama.cpp**, **Ollama**,
-**LM Studio** or **vLLM**. It is one of the [Maprisma](https://github.com/maprisma) apps and the COSMIC port of
+**LM Studio**, **vLLM** or **Strata**. It is one of the [Maprisma](https://github.com/maprisma) apps and the COSMIC port of
 the Omarchy bar widget [LLM Monitor](https://github.com/uBruckhaus/omarchy-llm-usage), which stays as it is. It
 uses the same collector. English only.
 
@@ -107,7 +107,7 @@ uses the same collector. English only.
   - **Output buffer:** the tokens of the reply being generated, against its limit.
   - **GPU activity:** load, temperature and power, plus the generation speed in tokens per second.
   - **System:** CPU and RAM.
-  - **Runtimes:** llama.cpp, Ollama, LM Studio and vLLM, each with its state, model, context fill, VRAM, CPU, RAM
+  - **Runtimes:** llama.cpp, Ollama, LM Studio, vLLM and Strata, each with its state, model, context fill, VRAM, CPU, RAM
     and the programs connected to it.
   - **Free GPU memory** and **Open btop**.
 - **Right click:** opens btop.

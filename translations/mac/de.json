@@ -25,7 +25,7 @@
   "Unloaded: {0}.": "Entladen: {0}.",
   "Could not unload: {0}.": "Konnte nicht entladen: {0}.",
   "Stop by hand where it runs: {0}.": "Bitte dort beenden, wo es läuft: {0}.",
-  "Nothing is loaded in Ollama, llama.cpp or LM Studio.": "In Ollama, llama.cpp und LM Studio ist nichts geladen.",
+  "Nothing is loaded in Ollama, llama.cpp, LM Studio or Strata.": "In Ollama, llama.cpp, LM Studio und Strata ist nichts geladen.",
   "Python 3 was not found. Install the Xcode Command Line Tools (xcode-select --install) or Homebrew Python.": "Python 3 wurde nicht gefunden. Installiere die Xcode Command Line Tools (xcode-select --install) oder Python über Homebrew.",
   "The collector script was not found.": "Das Sammelskript wurde nicht gefunden.",
   "The collector stopped; restarting…": "Das Sammelskript wurde beendet; Neustart…"
